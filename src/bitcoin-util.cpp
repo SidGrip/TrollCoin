@@ -140,6 +140,7 @@ static int Grind(const std::vector<std::string>& args, std::string& strPrint)
     }
     if (found) {
         header.nNonce = proposed_nonce;
+        header.InvalidateCache();
     } else {
         strPrint = "Could not satisfy difficulty target";
         return EXIT_FAILURE;

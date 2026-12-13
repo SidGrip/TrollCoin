@@ -155,11 +155,11 @@ You can also manually configure your node to be reachable from the Tor network.
 Add these lines to your `/etc/tor/torrc` (or equivalent config file):
 
     HiddenServiceDir /var/lib/tor/trollcoin-service/
-    HiddenServicePort 15000 127.0.0.1:15717
+    HiddenServicePort 15000 127.0.0.1:15001
 
 The directory can be different of course, but virtual port numbers should be equal to
 your trollcoind's P2P listen port (15000 by default), and target addresses and ports
-should be equal to binding address and port for inbound Tor connections (127.0.0.1:15717 by default).
+should be equal to binding address and port for inbound Tor connections (127.0.0.1:15001 by default).
 
     -externalip=X   You can tell trollcoind about its publicly reachable addresses using
                     this option, and this can be an onion address. Given the above

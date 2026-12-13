@@ -163,14 +163,16 @@ void TestAddAddressesToSendBook(interfaces::Node& node)
     QCOMPARE(table_view->model()->rowCount(), 1);
 
     // Submit a new address which should add successfully - we expect the
-    // warning message to be blank.
+    // warning message to be blank. Use a label prefix containing '_' so random
+    // Base58 legacy addresses (which can contain "io", unlike Bech32) cannot
+    // spuriously match the filter query.
     EditAddressAndSubmit(
-        &editAddressDialog, QString("io - new A"), new_address_a, QString(""));
+        &editAddressDialog, QString("_o - new A"), new_address_a, QString(""));
     check_addbook_size(3);
     QCOMPARE(table_view->model()->rowCount(), 2);
 
     EditAddressAndSubmit(
-        &editAddressDialog, QString("io - new B"), new_address_b, QString(""));
+        &editAddressDialog, QString("_o - new B"), new_address_b, QString(""));
     check_addbook_size(4);
     QCOMPARE(table_view->model()->rowCount(), 3);
 
@@ -182,17 +184,17 @@ void TestAddAddressesToSendBook(interfaces::Node& node)
     search_line->setText(s_label);
     QCOMPARE(table_view->model()->rowCount(), 1);
 
-    search_line->setText("io");
+    search_line->setText("_o");
     QCOMPARE(table_view->model()->rowCount(), 2);
 
     // Check wildcard "?".
-    search_line->setText("io?new");
+    search_line->setText("_o?new");
     QCOMPARE(table_view->model()->rowCount(), 0);
-    search_line->setText("io???new");
+    search_line->setText("_o???new");
     QCOMPARE(table_view->model()->rowCount(), 2);
 
     // Check wildcard "*".
-    search_line->setText("io*new");
+    search_line->setText("_o*new");
     QCOMPARE(table_view->model()->rowCount(), 2);
     search_line->setText("*");
     QCOMPARE(table_view->model()->rowCount(), 3);

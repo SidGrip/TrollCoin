@@ -20,25 +20,26 @@ void StakeCoins(CWallet& wallet, bool fStake) {
 }
 
 void StartStake(CWallet& wallet) {
+    bool can_stake = false;
     if (wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
         wallet.WalletLogPrintf("Wallet can't contain any private keys - staking disabled\n");
-        wallet.m_enabled_staking = false;
     }
     else if (wallet.IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET)) {
         wallet.WalletLogPrintf("Wallet is blank - staking disabled\n");
-        wallet.m_enabled_staking = false;
     }
     else if (!WITH_LOCK(wallet.cs_wallet, return wallet.GetKeyPoolSize())) {
         wallet.WalletLogPrintf("Error: Keypool is empty, please make sure the wallet contains keys, call keypoolrefill and restart the staking thread\n");
-        wallet.m_enabled_staking = false;
     }
     else {
-        wallet.m_enabled_staking = true;
+        can_stake = true;
     }
-    StakeCoins(wallet, wallet.m_enabled_staking);
+    LOCK(wallet.m_stake_thread_mutex);
+    wallet.m_enabled_staking = can_stake;
+    StakeCoins(wallet, can_stake);
 }
 
 void StopStake(CWallet& wallet) {
+    LOCK(wallet.m_stake_thread_mutex);
     if (!wallet.threadStakeMinerGroup) {
         if (wallet.m_enabled_staking)
             wallet.m_enabled_staking = false;
@@ -47,7 +48,7 @@ void StopStake(CWallet& wallet) {
         wallet.m_stop_staking_thread = true;
         wallet.m_enabled_staking = false;
         StakeCoins(wallet, false);
-        wallet.threadStakeMinerGroup = 0;
+        wallet.threadStakeMinerGroup.reset();
         wallet.m_stop_staking_thread = false;
     }
 }
@@ -162,29 +163,15 @@ void AvailableCoinsForStaking(const CWallet& wallet,
                 continue;
             }
 
-            std::unique_ptr<SigningProvider> provider = wallet.GetSolvingProvider(output.scriptPubKey);
-
-            bool solvable = provider ? InferDescriptor(output.scriptPubKey, *provider)->IsSolvable() : false;
-            bool spendable = ((mine & ISMINE_SPENDABLE) != ISMINE_NO) || (((mine & ISMINE_WATCH_ONLY) != ISMINE_NO) && (coinControl && coinControl->fAllowWatchOnly && solvable));
+            bool spendable = ((mine & ISMINE_SPENDABLE) != ISMINE_NO);
+            if (!spendable && ((mine & ISMINE_WATCH_ONLY) != ISMINE_NO) && coinControl && coinControl->fAllowWatchOnly) {
+                std::unique_ptr<SigningProvider> provider = wallet.GetSolvingProvider(output.scriptPubKey);
+                bool solvable = provider ? InferDescriptor(output.scriptPubKey, *provider)->IsSolvable() : false;
+                spendable = solvable;
+            }
 
             // Filter by spendable outputs only
             if (!spendable && params.only_spendable) continue;
-
-            // If the Output is P2SH and spendable, we want to know if it is
-            // a P2SH (legacy) or one of P2SH-P2WPKH, P2SH-P2WSH (P2SH-Segwit). We can determine
-            // this from the redeemScript. If the Output is not spendable, it will be classified
-            // as a P2SH (legacy), since we have no way of knowing otherwise without the redeemScript
-            CScript script;
-            if (output.scriptPubKey.IsPayToScriptHash() && solvable) {
-                CTxDestination destination;
-                if (!ExtractDestination(output.scriptPubKey, destination))
-                    continue;
-                const CScriptID& hash = ToScriptID(std::get<ScriptHash>(destination));
-                if (!provider->GetCScript(hash, script))
-                    continue;
-            } else {
-                script = output.scriptPubKey;
-            }
 
             if (spendable)
                 vCoins.push_back(std::make_pair(&wtx, i));
@@ -230,15 +217,21 @@ bool SelectCoinsForStaking(const CWallet& wallet, CAmount& nTargetValue, std::se
 
         std::pair<int64_t,std::pair<const CWalletTx*,unsigned int> > coin = std::make_pair(n,std::make_pair(pcoin, i));
 
-        if (n >= nTargetValue)
+        if (n > nTargetValue)
         {
-            // If input value is greater or equal to target then simply insert
-            // it into the current subset and exit
+            // A single UTXO larger than the allowed (non-reserved) balance cannot
+            // be staked without violating m_reserve_balance. Skip it so stake
+            // weight matches what CreateCoinStake can actually stake.
+            continue;
+        }
+        else if (n == nTargetValue)
+        {
+            // Exact match for allowed target; insert and stop.
             setCoinsRet.insert(coin.second);
             nValueRet += coin.first;
             break;
         }
-        else if (n < nTargetValue + CENT)
+        else
         {
             setCoinsRet.insert(coin.second);
             nValueRet += coin.first;
@@ -253,11 +246,13 @@ typedef std::vector<unsigned char> valtype;
 bool CreateCoinStake(CWallet& wallet, unsigned int nBits, int64_t nSearchInterval, CMutableTransaction& txNew, CAmount& nFees, CTxDestination destination)
 {
     bool fAllowWatchOnly = wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS);
-    CBlockIndex* pindexPrev = wallet.chain().getTip();
     arith_uint256 bnTargetPerCoinDay;
     bnTargetPerCoinDay.SetCompact(nBits);
 
-    LOCK2(cs_main, wallet.cs_wallet);
+    LOCK2(wallet.cs_wallet, cs_main);
+    CBlockIndex* pindexPrev = wallet.chain().getTip();
+    if (!pindexPrev)
+        return false;
     txNew.vin.clear();
     txNew.vout.clear();
 
@@ -357,7 +352,10 @@ bool CreateCoinStake(CWallet& wallet, unsigned int nBits, int64_t nSearchInterva
                 {
                     std::vector<valtype> vSolutionsTmp;
                     CScript scriptPubKeyTmp = GetScriptForDestination(destination);
-                    Solver(scriptPubKeyTmp, vSolutionsTmp);
+                    if (Solver(scriptPubKeyTmp, vSolutionsTmp) != TxoutType::PUBKEYHASH || vSolutionsTmp.empty()) {
+                        LogPrint(BCLog::COINSTAKE, "CreateCoinStake : minter destination is not P2PKH\n");
+                        break;
+                    }
                     std::unique_ptr<SigningProvider> provider = wallet.GetSolvingProvider(scriptPubKeyTmp);
                     if (!provider) {
                         LogPrint(BCLog::COINSTAKE, "CreateCoinStake : failed to get signing provider for output %s\n", pcoin.first->tx->vout[pcoin.second].ToString());
@@ -473,8 +471,10 @@ bool CreateCoinStake(CWallet& wallet, unsigned int nBits, int64_t nSearchInterva
         wallet.chain().findCoins(coins);
         // Script verification errors
         std::map<int, bilingual_str> input_errors;
-        int nTime = txNew.nTime;
-        wallet.SignTransaction(txNew, coins, SIGHASH_ALL, input_errors);
+        const uint32_t nTime = txNew.nTime;
+        if (!wallet.SignTransaction(txNew, coins, SIGHASH_ALL, input_errors)) {
+            return error("CreateCoinStake : failed to sign coinstake");
+        }
         txNew.nTime = nTime;
     }
 

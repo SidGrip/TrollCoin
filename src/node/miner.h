@@ -190,6 +190,10 @@ public:
     /** Construct a new block template with coinbase to scriptPubKeyIn */
     std::unique_ptr<CBlockTemplate> CreateNewBlock(const CScript& scriptPubKeyIn, CWallet* pwallet = nullptr, bool* pfPoSCancel = nullptr, int64_t* pFees = 0, CTxDestination destination = CNoDestination());
 
+    /** Construct a PoS block template (empty coinbase, PoS target, masked stake time,
+      * finalized commitments, no coinstake yet) for external stakers (e.g. checkkernel). */
+    std::unique_ptr<CBlockTemplate> CreateNewPoSTemplate(int64_t nStakeTime, int64_t* pFees = nullptr);
+
     inline static std::optional<int64_t> m_last_block_num_txs{};
     inline static std::optional<int64_t> m_last_block_weight{};
 

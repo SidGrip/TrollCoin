@@ -4,7 +4,7 @@ Unauthenticated REST Interface
 The REST API can be enabled with the `-rest` option.
 
 The interface runs on the same port as the JSON-RPC interface, by default port 17000 for mainnet, port 27000 for testnet,
-and port 35715 for regtest.
+and port 37000 for regtest.
 
 REST Interface consistency guarantees
 -------------------------------------
@@ -107,7 +107,7 @@ input and output serialization (relevant for `bin` and `hex` output formats).
 
 Example (regtest):
 ```
-$ curl localhost:35715/rest/getutxos/checkmempool/d183e0d4dabca06e7ca1d7e5776d602e8198ad1790e24af3eac317bebe050c5d-0.json 2>/dev/null | json_pp
+$ curl localhost:37000/rest/getutxos/checkmempool/d183e0d4dabca06e7ca1d7e5776d602e8198ad1790e24af3eac317bebe050c5d-0.json 2>/dev/null | json_pp
 {
    "chainHeight" : 111,
    "chaintipHash" : "39d204a943d6c86298ca0cad5ed1b7f356dec95f59b7bae2aae03c2d02ed781c",

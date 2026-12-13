@@ -353,7 +353,7 @@ private:
 
     void AddScriptPubKeys(const DescriptorScriptPubKeyMan* desc_spkm, int32_t last_range_end = 0)
     {
-        for (const auto& script_pub_key : desc_spkm->GetScriptPubKeys(last_range_end)) {
+        for (const auto& script_pub_key : desc_spkm->GetFilterScriptPubKeys(last_range_end)) {
             m_filter_set.emplace(script_pub_key.begin(), script_pub_key.end());
         }
     }
@@ -1177,6 +1177,9 @@ bool CWallet::LoadToWallet(const uint256& hash, const UpdateWalletTxFn& fill_wtx
     const auto& ins = mapWallet.emplace(std::piecewise_construct, std::forward_as_tuple(hash), std::forward_as_tuple(nullptr, TxStateInactive{}));
     CWalletTx& wtx = ins.first->second;
     if (!fill_wtx(wtx, ins.second)) {
+        if (ins.second) {
+            mapWallet.erase(ins.first);
+        }
         return false;
     }
     // If wallet doesn't have a chain (e.g when using bitcoin-wallet tool),
@@ -1231,7 +1234,10 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
                 std::pair<TxSpends::const_iterator, TxSpends::const_iterator> range = mapTxSpends.equal_range(txin.prevout);
                 while (range.first != range.second) {
                     if (range.first->second != tx.GetHash()) {
-                        WalletLogPrintf("Transaction %s (in block %s) conflicts with wallet transaction %s (both spend %s:%i)\n", tx.GetHash().ToString(), conf->confirmed_block_hash.ToString(), range.first->second.ToString(), range.first->first.hash.ToString(), range.first->first.n);
+                        // Orphaned coinstakes regularly conflict with later stakes; suppress noisy log
+                        if (!tx.IsCoinStake()) {
+                            WalletLogPrintf("Transaction %s (in block %s) conflicts with wallet transaction %s (both spend %s:%i)\n", tx.GetHash().ToString(), conf->confirmed_block_hash.ToString(), range.first->second.ToString(), range.first->first.hash.ToString(), range.first->first.n);
+                        }
                         MarkConflicted(conf->confirmed_block_hash, conf->confirmed_block_height, range.first->second);
                     }
                     range.first++;
@@ -1992,8 +1998,15 @@ void CWallet::AbandonOrphanedCoinstakes()
     for (std::pair<const uint256, CWalletTx>& item : mapWallet) {
         const uint256& wtxid = item.first;
         CWalletTx& wtx = item.second;
-        assert(wtx.GetHash() == wtxid);
-        if (GetTxDepthInMainChain(wtx) == 0 && !wtx.isAbandoned() && wtx.IsCoinStake()) {
+        if (!wtx.tx) {
+            WalletLogPrintf("Warning: Null transaction in mapWallet for key %s. Skipping.\n", wtxid.ToString());
+            continue;
+        }
+        if (wtx.GetHash() != wtxid) {
+            WalletLogPrintf("Warning: Transaction hash mismatch in mapWallet. Key: %s, Hash: %s. Skipping.\n", wtxid.ToString(), wtx.GetHash().ToString());
+            continue;
+        }
+        if (!wtx.isConfirmed() && GetTxDepthInMainChain(wtx) == 0 && !wtx.isAbandoned() && wtx.IsCoinStake()) {
             LogPrint(BCLog::COINSTAKE, "Abandoning coinstake wtx %s\n", wtx.GetHash().ToString());
             if (!AbandonTransaction(wtxid)) {
                 LogPrint(BCLog::COINSTAKE, "Failed to abandon coinstake tx %s\n", wtx.GetHash().ToString());

@@ -17,6 +17,8 @@
 
 #include <univalue.h>
 
+#include <algorithm>
+
 using node::BlockAssembler;
 
 namespace wallet {
@@ -31,13 +33,17 @@ static RPCHelpMan getstakinginfo()
                     {
                         {RPCResult::Type::BOOL, "enabled", "'true' if staking is enabled"},
                         {RPCResult::Type::BOOL, "staking", "'true' if wallet is currently staking"},
-                        {RPCResult::Type::STR, "errors", "error messages"},
+                        {RPCResult::Type::NUM, "blocks", "The current block height"},
+                        {RPCResult::Type::NUM, "currentblockweight", /*optional=*/true, "The block weight of the last assembled block (only present if a block was ever assembled)"},
+                        {RPCResult::Type::NUM, "currentblocktx", /*optional=*/true, "The number of block transactions of the last assembled block (only present if a block was ever assembled)"},
                         {RPCResult::Type::NUM, "pooledtx", "The size of the mempool"},
-                        {RPCResult::Type::NUM, "difficulty", "The current difficulty"},
+                        {RPCResult::Type::NUM, "difficulty", "The current proof-of-stake difficulty"},
                         {RPCResult::Type::NUM, "search-interval", "The staker search interval"},
                         {RPCResult::Type::NUM, "weight", "The staker weight"},
                         {RPCResult::Type::NUM, "netstakeweight", "Network stake weight"},
                         {RPCResult::Type::NUM, "expectedtime", "Expected time to earn reward"},
+                        {RPCResult::Type::STR, "chain", "Current network name (main, test, signet, regtest)"},
+                        {RPCResult::Type::STR, "warnings", "Any network and blockchain warnings"},
                     }
                 },
                 RPCExamples{
@@ -50,13 +56,15 @@ static RPCHelpMan getstakinginfo()
     if (!pwallet) return NullUniValue;
 
     uint64_t nWeight = 0;
-    uint64_t lastCoinStakeSearchInterval = 0;
+    int64_t lastCoinStakeSearchInterval = 0;
 
     if (pwallet)
     {
         LOCK(pwallet->cs_wallet);
         nWeight = pwallet->GetStakeWeight();
-        lastCoinStakeSearchInterval = pwallet->m_enabled_staking ? pwallet->m_last_coin_stake_search_interval : 0;
+        lastCoinStakeSearchInterval = pwallet->m_enabled_staking
+            ? std::max<int64_t>(0, pwallet->m_last_coin_stake_search_interval.load())
+            : 0;
     }
 
     const CTxMemPool& mempool = pwallet->chain().mempool();
@@ -67,7 +75,7 @@ static RPCHelpMan getstakinginfo()
     UniValue obj(UniValue::VOBJ);
 
     uint64_t nNetworkWeight = 1.1429 * GetPoSKernelPS(chainman);
-    bool staking = lastCoinStakeSearchInterval && nWeight;
+    bool staking = pwallet->m_staker_active.load() && pwallet->m_enabled_staking.load() && nWeight;
 
     const Consensus::Params& consensusParams = Params().GetConsensus();
     int64_t nTargetSpacing = consensusParams.nTargetSpacing;
@@ -83,7 +91,7 @@ static RPCHelpMan getstakinginfo()
 
     obj.pushKV("difficulty", GetDifficulty(GetLastBlockIndex(chainman.m_best_header, true)));
 
-    obj.pushKV("search-interval", (int)lastCoinStakeSearchInterval);
+    obj.pushKV("search-interval", lastCoinStakeSearchInterval);
     obj.pushKV("weight", (uint64_t)nWeight);
     obj.pushKV("netstakeweight", (uint64_t)nNetworkWeight);
     obj.pushKV("expectedtime", nExpectedTime);
@@ -109,6 +117,7 @@ static RPCHelpMan staking()
                 RPCResult::Type::OBJ, "", "",
                 {
                     {RPCResult::Type::BOOL, "staking", "if staking is active or not. false: inactive, true: active"},
+                    {RPCResult::Type::STR, "error", /*optional=*/true, "Error message if staking could not be enabled"},
                 }
             },
             RPCExamples{
@@ -176,6 +185,7 @@ static RPCHelpMan reservebalance()
     std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
     if (!pwallet) return NullUniValue;
 
+    LOCK(pwallet->cs_wallet);
     if (request.params.size() > 0)
     {
         bool fReserve = request.params[0].get_bool();
@@ -226,15 +236,16 @@ static RPCHelpMan checkkernel()
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",
                     {
-                        {RPCResult::Type::BOOL, "found", "?"},
-                        {RPCResult::Type::OBJ, "kernel", "",
+                        {RPCResult::Type::BOOL, "found", "Whether a valid stake kernel was found"},
+                        {RPCResult::Type::OBJ, "kernel", /*optional=*/true, "Kernel details (present when found is true)",
                             {
                                 {RPCResult::Type::STR_HEX, "txid", "The transaction hash in hex"},
-                                {RPCResult::Type::NUM, "vout", "?"},
-                                {RPCResult::Type::NUM, "time", "?"},
+                                {RPCResult::Type::NUM, "vout", "The output index"},
+                                {RPCResult::Type::NUM, "time", "The masked kernel timestamp"},
                             }},
-                        {RPCResult::Type::STR_HEX, "blocktemplate", "?"},
-                        {RPCResult::Type::NUM, "blocktemplatefees", "?"},
+                        {RPCResult::Type::STR_HEX, "blocktemplate", /*optional=*/true, "Serialized block template (present when createblocktemplate is true)"},
+                        {RPCResult::Type::NUM, "blocktemplatefees", /*optional=*/true, "Total fees in the block template"},
+                        {RPCResult::Type::STR_HEX, "blocktemplatesignkey", /*optional=*/true, "Hex public key for signing the block template"},
                     },
                 },
                 RPCExamples{
@@ -248,9 +259,6 @@ static RPCHelpMan checkkernel()
 
     const CTxMemPool& mempool = pwallet->chain().mempool();
     ChainstateManager& chainman = pwallet->chain().chainman();
-    LOCK(cs_main);
-    const CChain& active_chain = chainman.ActiveChain();
-    Chainstate& active_chainstate = chainman.ActiveChainstate();
 
     UniValue inputs = request.params[0].get_array();
     bool fCreateBlockTemplate = request.params.size() > 1 ? request.params[1].get_bool() : false;
@@ -265,12 +273,9 @@ static RPCHelpMan checkkernel()
         }
     }
 
-    COutPoint kernel;
-    CBlockIndex* pindexPrev = active_chain.Tip();
-    unsigned int nBits = GetNextTargetRequired(pindexPrev, Params().GetConsensus(), true);
-    int64_t nTime = GetAdjustedTimeSeconds();
-    nTime &= ~Params().GetConsensus().nStakeTimestampMask;
-
+    // Parse inputs before taking locks.
+    std::vector<COutPoint> candidate_inputs;
+    candidate_inputs.reserve(inputs.size());
     for (unsigned int idx = 0; idx < inputs.size(); idx++) {
         const UniValue& o = inputs[idx].get_obj();
 
@@ -288,71 +293,136 @@ static RPCHelpMan checkkernel()
         if (nOutput < 0)
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, vout must be positive");
 
-        COutPoint cInput(uint256S(txid), nOutput);
-        if (CheckKernel(pindexPrev, nBits, nTime, cInput, active_chainstate.CoinsTip()))
-        {
-            kernel = cInput;
-            break;
-        }
+        candidate_inputs.emplace_back(uint256S(txid), nOutput);
     }
 
-    UniValue result(UniValue::VOBJ);
-    result.pushKV("found", !kernel.IsNull());
+    COutPoint kernel;
+    uint256 checked_tip;
+    int64_t nTime = GetAdjustedTimeSeconds();
+    nTime &= ~Params().GetConsensus().nStakeTimestampMask;
 
-    if (kernel.IsNull())
+    auto find_kernel_on_tip = [&](CBlockIndex* pindexPrev, CCoinsViewCache& coins_tip) -> COutPoint {
+        AssertLockHeld(cs_main);
+        AssertLockHeld(mempool.cs);
+        const int64_t min_stake_time = Params().MineBlocksOnDemand()
+            ? (pindexPrev->GetMedianTimePast() + 1)
+            : std::max(pindexPrev->GetMedianTimePast() + 1, pindexPrev->GetBlockTime() + 1);
+        if (nTime < min_stake_time) {
+            return {};
+        }
+        unsigned int nBits = GetNextTargetRequired(pindexPrev, Params().GetConsensus(), true);
+        for (const COutPoint& cInput : candidate_inputs) {
+            // Skip inputs already spent by a mempool transaction so a returned
+            // kernel can never double-spend against transactions selected into
+            // the PoS block template.
+            if (mempool.isSpent(cInput)) {
+                continue;
+            }
+            if (CheckKernel(pindexPrev, nBits, nTime, cInput, coins_tip)) {
+                return cInput;
+            }
+        }
+        return {};
+    };
+
+    {
+        LOCK2(cs_main, mempool.cs);
+        const CChain& active_chain = chainman.ActiveChain();
+        Chainstate& active_chainstate = chainman.ActiveChainstate();
+        CBlockIndex* pindexPrev = active_chain.Tip();
+        if (!pindexPrev) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "Chain tip not available");
+        }
+        checked_tip = pindexPrev->GetBlockHash();
+        kernel = find_kernel_on_tip(pindexPrev, active_chainstate.CoinsTip());
+    }
+
+    if (kernel.IsNull() || !fCreateBlockTemplate) {
+        UniValue result(UniValue::VOBJ);
+        result.pushKV("found", !kernel.IsNull());
+        if (!kernel.IsNull()) {
+            UniValue oKernel(UniValue::VOBJ);
+            oKernel.pushKV("txid", kernel.hash.GetHex());
+            oKernel.pushKV("vout", (int64_t)kernel.n);
+            oKernel.pushKV("time", nTime);
+            result.pushKV("kernel", oKernel);
+        }
         return result;
+    }
 
-    UniValue oKernel(UniValue::VOBJ);
-    oKernel.pushKV("txid", kernel.hash.GetHex());
-    oKernel.pushKV("vout", (int64_t)kernel.n);
-    oKernel.pushKV("time", nTime);
-    result.pushKV("kernel", oKernel);
-
-    if (!fCreateBlockTemplate)
-        return result;
-
+    // Perform all wallet operations without holding cs_main so lock order never
+    // inverts against PoSMiner (which holds cs_wallet -> cs_main).
     if (!pwallet->IsLocked())
         pwallet->TopUpKeyPool();
-
-    bool fPoSCancel = false;
-    int64_t nFees;
-    std::unique_ptr<node::CBlockTemplate> pblocktemplate(BlockAssembler{active_chainstate, &mempool}.CreateNewBlock(CScript(), nullptr, &fPoSCancel, &nFees));
-    if (!pblocktemplate.get())
-        throw JSONRPCError(RPC_INTERNAL_ERROR, "Couldn't create new block");
-
-    CBlock *pblock = &pblocktemplate->block;
-    CMutableTransaction coinstakeTx(*pblock->vtx[0]);
-    pblock->nTime = coinstakeTx.nTime = nTime;
-    pblock->vtx[0] = MakeTransactionRef(std::move(coinstakeTx));
-
-    CDataStream ss(SER_DISK);
-    ss << RPCTxSerParams(*pblock);
-
-    result.pushKV("blocktemplate", HexStr(ss));
-    result.pushKV("blocktemplatefees", nFees);
 
     if (!pwallet->CanGetAddresses(true)) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Error: This wallet has no available keys");
     }
 
-    // Prepare reserve destination
-    OutputType output_type = pwallet->m_default_change_type ? *pwallet->m_default_change_type : pwallet->m_default_address_type;
-    auto op_dest = pwallet->GetNewChangeDestination(output_type);
+    // Block signing keys require a legacy ECDSA pubkey (P2PK / P2PKH).
+    auto op_dest = pwallet->GetNewChangeDestination(OutputType::LEGACY);
     if (!op_dest) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Error: Keypool ran out, please call keypoolrefill first");
     }
     std::vector<valtype> vSolutionsTmp;
     CScript scriptPubKeyTmp = GetScriptForDestination(*op_dest);
-    Solver(scriptPubKeyTmp, vSolutionsTmp);
-    std::unique_ptr<SigningProvider> provider = pwallet->GetSolvingProvider(scriptPubKeyTmp);
-    if (!provider) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "Error: failed to get signing provider");
+    if (Solver(scriptPubKeyTmp, vSolutionsTmp) != TxoutType::PUBKEYHASH || vSolutionsTmp.empty()) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Error: failed to resolve legacy signing destination");
     }
     CKeyID ckey = CKeyID(uint160(vSolutionsTmp[0]));
     CPubKey pkey;
-    if (!provider.get()->GetPubKey(ckey, pkey)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "Error: failed to get key");
+    {
+        // Hold cs_wallet while iterating m_spk_managers in GetSolvingProvider.
+        LOCK(pwallet->cs_wallet);
+        std::unique_ptr<SigningProvider> provider = pwallet->GetSolvingProvider(scriptPubKeyTmp);
+        if (!provider) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "Error: failed to get signing provider");
+        }
+        if (!provider->GetPubKey(ckey, pkey)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "Error: failed to get key");
+        }
     }
+
+    int64_t nFees{0};
+    std::unique_ptr<node::CBlockTemplate> pblocktemplate;
+    {
+        LOCK2(cs_main, mempool.cs);
+        Chainstate& active_chainstate = chainman.ActiveChainstate();
+        CBlockIndex* pindexNow = active_chainstate.m_chain.Tip();
+        if (!pindexNow) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "Chain tip not available");
+        }
+        // If the chain tip moved or the selected kernel was spent in the mempool
+        // while fetching the signing key, re-verify under the same cs_main +
+        // mempool.cs hold so the returned kernel and PoS template always share
+        // the exact same parent and cannot conflict over the kernel outpoint.
+        if (pindexNow->GetBlockHash() != checked_tip || mempool.isSpent(kernel)) {
+            kernel = find_kernel_on_tip(pindexNow, active_chainstate.CoinsTip());
+            if (kernel.IsNull()) {
+                UniValue result(UniValue::VOBJ);
+                result.pushKV("found", false);
+                return result;
+            }
+        }
+        pblocktemplate = BlockAssembler{active_chainstate, &mempool}.CreateNewPoSTemplate(nTime, &nFees);
+    }
+    if (!pblocktemplate.get())
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Couldn't create new block");
+
+    CBlock *pblock = &pblocktemplate->block;
+
+    CDataStream ss(SER_DISK);
+    ss << RPCTxSerParams(*pblock);
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("found", true);
+    UniValue oKernel(UniValue::VOBJ);
+    oKernel.pushKV("txid", kernel.hash.GetHex());
+    oKernel.pushKV("vout", (int64_t)kernel.n);
+    oKernel.pushKV("time", nTime);
+    result.pushKV("kernel", oKernel);
+    result.pushKV("blocktemplate", HexStr(ss));
+    result.pushKV("blocktemplatefees", nFees);
     result.pushKV("blocktemplatesignkey", HexStr(pkey));
 
     return result;

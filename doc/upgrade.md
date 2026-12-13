@@ -49,11 +49,18 @@ upgrade later.
 
 **4. Start TrollCoin 3.0.** It creates a new, empty data folder and begins
 downloading and verifying the chain. This takes a while — the chain is over
-8.5 million blocks.
+8.5 million blocks. **Do not create a new wallet yet** if you plan to copy your
+2.x `wallet.dat` into the root data folder in step 5.
 
 **5. Bring your wallet across.** Close 3.0, copy `wallet.dat` from
 `TrollCoin-old` into the new data folder, and start 3.0 again. Your balance
 appears once the sync has caught up.
+
+Note: if a `wallets` subfolder already exists inside the new data folder (for
+example if you created a wallet during step 4), 3.0 loads wallets from that
+`wallets` subfolder instead of the root data folder. In that case, copy your
+2.x `wallet.dat` into a subfolder such as `wallets/legacy/wallet.dat` and open
+it via File > Open Wallet (or `loadwallet "legacy"`).
 
 Once 3.0 has been running happily for a while, you can delete `TrollCoin-old`
 to reclaim the disk space. The old block files (`blk0001.dat` and the
@@ -86,27 +93,30 @@ Import a key with `importdescriptors` instead.
 First ask the client to check the descriptor and give you its checksum:
 
 ```
-getdescriptorinfo "pkh(YOUR_PRIVATE_KEY)"
+getdescriptorinfo "combo(YOUR_PRIVATE_KEY)"
 ```
 
 That returns a `checksum` field. Append it to the descriptor after a `#` and
 import:
 
 ```
-importdescriptors "[{\"desc\":\"pkh(YOUR_PRIVATE_KEY)#CHECKSUM\",\"timestamp\":\"now\",\"label\":\"imported\"}]"
+importdescriptors "[{\"desc\":\"combo(YOUR_PRIVATE_KEY)#CHECKSUM\",\"timestamp\":\"now\",\"label\":\"imported\"}]"
 ```
 
 `"timestamp": "now"` skips rescanning history. If the key has older
 transactions you want the wallet to find, use the approximate Unix time the key
 was first used instead, and the wallet will rescan from there.
 
-Use `pkh(...)` for mainnet addresses, which are the `T...` form. Check the
+Use `combo(...)` rather than `pkh(...)` when importing keys from a 2.x wallet:
+`combo(...)` tracks both legacy `T...` (P2PKH) addresses and raw public-key
+(P2PK) outputs produced by proof-of-stake coinstakes, ensuring balances, PSBT
+signing, and compact-block-filter rescans all find staked outputs. Check the
 result with `getaddressinfo <address>`; `"ismine": true` means the wallet holds
 the key.
 
 Note that `getdescriptorinfo` also returns a `descriptor` field. That one has
 the private key stripped out and only imports as watch-only, so use your own
-`pkh(KEY)#CHECKSUM` string, not that field.
+`combo(KEY)#CHECKSUM` string, not that field.
 
 Converting an old wallet instead
 --------------------------------

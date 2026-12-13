@@ -519,7 +519,11 @@ public:
     }
     int64_t getLastCoinStakeSearchInterval() override
     {
-        return m_wallet->m_last_coin_stake_search_interval;
+        return m_wallet->m_last_coin_stake_search_interval.load();
+    }
+    bool getStakerActive() override
+    {
+        return m_wallet->m_staker_active.load();
     }
     bool getWalletUnlockStakingOnly() override
     {

@@ -33,6 +33,7 @@
 
 #include <QDebug>
 #include <QMessageBox>
+#include <QPointer>
 #include <QSet>
 #include <QTimer>
 #include <QFile>
@@ -47,14 +48,14 @@ class WalletWorker : public QObject
 {
     Q_OBJECT
 public:
-    WalletModel *walletModel;
+    QPointer<WalletModel> walletModel;
     WalletWorker(WalletModel *_walletModel):
         walletModel(_walletModel){}
 
 private Q_SLOTS:
     void updateModel()
     {
-        if(walletModel && walletModel->node().shutdownRequested())
+        if(!walletModel || walletModel->node().shutdownRequested())
             return;
 
         // Update the model with results of task that take more time to be completed
@@ -82,7 +83,9 @@ WalletModel::WalletModel(std::unique_ptr<interfaces::Wallet> wallet, ClientModel
 
     // Start thread
     worker = new WalletWorker(this);
+    m_worker_guard = worker;
     worker->moveToThread(&(t));
+    connect(&t, &QThread::finished, worker, &QObject::deleteLater);
     t.start();
 
     subscribeToCoreSignals();
@@ -90,9 +93,9 @@ WalletModel::WalletModel(std::unique_ptr<interfaces::Wallet> wallet, ClientModel
 
 WalletModel::~WalletModel()
 {
-    unsubscribeFromCoreSignals();
-
     join();
+
+    unsubscribeFromCoreSignals();
 }
 
 void WalletModel::startPollBalance()
@@ -106,7 +109,9 @@ void WalletModel::startPollBalance()
     // in the GUIUtil::ExceptionSafeConnect directly.
     connect(timer, &QTimer::timeout, this, &WalletModel::timerTimeout);
     GUIUtil::ExceptionSafeConnect(this, &WalletModel::timerTimeout, this, &WalletModel::pollBalanceChanged);
-    connect(timer, SIGNAL(timeout()), worker, SLOT(updateModel()));
+    if (worker) {
+        connect(timer, SIGNAL(timeout()), worker, SLOT(updateModel()));
+    }
     timer->start(MODEL_UPDATE_DELAY);
 }
 
@@ -634,7 +639,7 @@ CAmount WalletModel::getAvailableBalance(const CCoinControl* control)
 
 uint64_t WalletModel::getStakeWeight()
 {
-    return nWeight;
+    return nWeight.load();
 }
 
 bool WalletModel::getWalletUnlockStakingOnly()
@@ -649,22 +654,34 @@ void WalletModel::setWalletUnlockStakingOnly(bool unlock)
 
 void WalletModel::checkStakeWeightChanged()
 {
-    if (updateStakeWeight && m_wallet->tryGetStakeWeight(nWeight)) {
-        updateStakeWeight = false;
+    if (updateStakeWeight.exchange(false)) {
+        uint64_t weight{0};
+        if (m_wallet->tryGetStakeWeight(weight)) {
+            nWeight.store(weight);
+        } else {
+            // Re-arm refresh if wallet lock was busy so the next poll retries.
+            updateStakeWeight.store(true);
+        }
     }
 }
 
 void WalletModel::join()
 {
-    // Stop timer
-    if (timer)
+    // Stop timer before draining the worker thread.
+    if (timer) {
         timer->stop();
-
-    // Quit thread
-    if (t.isRunning()) {
-        if (worker)
-            worker->disconnect(this);
-        t.quit();
-        t.wait();
+        timer->disconnect();
     }
+
+    // Unconditionally quit and wait for the worker thread so QThread::finished
+    // and its deferred delete of worker always complete before join() returns.
+    t.quit();
+    t.wait();
+
+    // Only delete if the thread never ran/finished (guarded pointer clears on deletion).
+    if (m_worker_guard) {
+        m_worker_guard->disconnect(this);
+        delete m_worker_guard.data();
+    }
+    worker = nullptr;
 }

@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <QObject>
+#include <QPointer>
 #include <QThread>
 
 enum class OutputType;
@@ -200,11 +201,12 @@ private:
     uint256 m_cached_last_update_tip{};
 
     int pollNum = 0;
-    uint64_t nWeight;
+    std::atomic<uint64_t> nWeight{0};
     std::atomic<bool> updateStakeWeight;
 
     QThread t;
     WalletWorker *worker;
+    QPointer<QObject> m_worker_guard;
 
     void subscribeToCoreSignals();
     void unsubscribeFromCoreSignals();

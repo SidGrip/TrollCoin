@@ -714,11 +714,16 @@ public:
     // serves to disable the trivial sendmoney when OS account compromised
     // provides no real security
     std::atomic<bool> m_wallet_unlock_staking_only{false};
-    int64_t m_last_coin_stake_search_interval{0};
+    std::atomic<int64_t> m_last_coin_stake_search_interval{0};
+    // Per-wallet staking state for multi-wallet independence and tip re-search
+    int64_t m_last_coin_stake_search_time{0};
+    uint256 m_last_coin_stake_search_tip{};
+    std::atomic<bool> m_staker_active{false};
     CAmount m_min_staking_amount{DEFAULT_MIN_STAKING_AMOUNT};
     CAmount m_reserve_balance{DEFAULT_RESERVE_BALANCE};
     std::atomic<bool> m_enabled_staking{false};
     std::atomic<bool> m_stop_staking_thread{false};
+    Mutex m_stake_thread_mutex;
     uint64_t GetStakeWeight() const;
 
     /** Number of pre-generated keys/scripts by each spkm (part of the look-ahead process, used to detect payments) */

@@ -42,6 +42,7 @@
 #include <wallet/rpc/util.h>
 #include <wallet/wallet.h>
 #include <wallet/walletdb.h>
+#include <algorithm>
 #include <memory>
 #include <stdint.h>
 
@@ -872,7 +873,12 @@ static RPCHelpMan getblocktemplate()
     result.pushKV("coinbasevalue", (int64_t)pblock->vtx[0]->vout[0].nValue);
     result.pushKV("longpollid", active_chain.Tip()->GetBlockHash().GetHex() + ToString(nTransactionsUpdatedLast));
     result.pushKV("target", hashTarget.GetHex());
-    result.pushKV("mintime", (int64_t)pindexPrev->GetMedianTimePast()+1);
+    int64_t min_time = pindexPrev->GetMedianTimePast() + 1;
+    if (chainman.GetParams().GetChainType() == ChainType::MAIN &&
+        pindexPrev->nHeight + 1 > chainman.GetParams().Checkpoints().GetHeight()) {
+        min_time = std::max(min_time, pindexPrev->GetBlockTime() + 1);
+    }
+    result.pushKV("mintime", min_time);
     result.pushKV("mutable", aMutable);
     result.pushKV("noncerange", "00000000ffffffff");
     int64_t nSigOpLimit = MAX_BLOCK_SIGOPS_COST;

@@ -180,6 +180,17 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     }
 
     pblock->nTime = GetAdjustedTimeSeconds();
+#ifdef ENABLE_WALLET
+    // For PoS templates, mask the block timestamp before selecting mempool
+    // transactions so no included tx can carry an nTime newer than the
+    // masked coinstake timestamp.
+    const int64_t nStakeSearchTime = pwallet
+        ? (pblock->nTime & ~chainparams.GetConsensus().nStakeTimestampMask)
+        : 0;
+    if (pwallet) {
+        pblock->nTime = nStakeSearchTime;
+    }
+#endif
     m_lock_time_cutoff = pindexPrev->GetMedianTimePast();
 
     // Decide whether to include witness transactions
@@ -223,21 +234,31 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
 
     // Proof-of-stake block
 #ifdef ENABLE_WALLET
-    // peercoin: if coinstake available add coinstake tx
-    static int64_t nLastCoinStakeSearchTime = GetAdjustedTimeSeconds();  // only initialized at startup
-
     if (pwallet) {
         // attempt to find a coinstake
         *pfPoSCancel = true;
         pblock->nBits = GetNextTargetRequired(pindexPrev, chainparams.GetConsensus(), true);
         CMutableTransaction txCoinStake;
-        txCoinStake.nTime &= ~chainparams.GetConsensus().nStakeTimestampMask;
+        txCoinStake.nTime = nStakeSearchTime;
 
-        int64_t nSearchTime = txCoinStake.nTime; // search to current time
+        const int64_t nSearchTime = txCoinStake.nTime;
+        // Match legacy 2.x GetPastTimeLimit() (strictly > parent block time) on
+        // non-regtest networks so 3.0 never stakes a block that 2.x nodes reject.
+        const int64_t min_stake_time = chainparams.MineBlocksOnDemand()
+            ? (pindexPrev->GetMedianTimePast() + 1)
+            : std::max(pindexPrev->GetMedianTimePast() + 1, pindexPrev->GetBlockTime() + 1);
+        const uint256 current_tip_hash = pindexPrev->GetBlockHash();
 
-        if (nSearchTime > nLastCoinStakeSearchTime) {
+        if (nSearchTime < min_stake_time) {
+            // Too early to stake on this tip; leave last search cursor intact.
+            return nullptr;
+        }
+
+        if (nSearchTime > pwallet->m_last_coin_stake_search_time ||
+            (nSearchTime == pwallet->m_last_coin_stake_search_time &&
+             current_tip_hash != pwallet->m_last_coin_stake_search_tip)) {
             if (wallet::CreateCoinStake(*pwallet, pblock->nBits, 1, txCoinStake, nFees, destination)) {
-                if (txCoinStake.nTime >= pindexPrev->GetMedianTimePast()+1) {
+                if (txCoinStake.nTime >= min_stake_time) {
                     // Make the coinbase tx empty in case of proof of stake
                     coinbaseTx.vout[0].SetEmpty();
                     pblock->nTime = coinbaseTx.nTime = txCoinStake.nTime;
@@ -245,8 +266,11 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
                     *pfPoSCancel = false;
                 }
             }
-            pwallet->m_last_coin_stake_search_interval = nSearchTime - nLastCoinStakeSearchTime;
-            nLastCoinStakeSearchTime = nSearchTime;
+            pwallet->m_last_coin_stake_search_interval = (pwallet->m_last_coin_stake_search_time > 0)
+                ? std::max<int64_t>(0, nSearchTime - pwallet->m_last_coin_stake_search_time)
+                : 1;
+            pwallet->m_last_coin_stake_search_time = nSearchTime;
+            pwallet->m_last_coin_stake_search_tip = current_tip_hash;
         }
         if (*pfPoSCancel)
             return nullptr; // peercoin: there is no point to continue if we failed to create coinstake
@@ -267,10 +291,17 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
 
     // Fill in header
     pblock->hashPrevBlock  = pindexPrev->GetBlockHash();
-    pblock->nTime = std::max(pindexPrev->GetMedianTimePast()+1, GetMaxTransactionTime(pblock));
-    if (!pblock->IsProofOfStake())
+    if (!pblock->IsProofOfStake()) {
+        int64_t min_pow_time = pindexPrev->GetMedianTimePast() + 1;
+        if (chainparams.GetChainType() == ChainType::MAIN &&
+            nHeight > chainparams.Checkpoints().GetHeight()) {
+            min_pow_time = std::max(min_pow_time, pindexPrev->GetBlockTime() + 1);
+        }
+        pblock->nTime = std::max(min_pow_time, GetMaxTransactionTime(pblock));
         UpdateTime(pblock, chainparams.GetConsensus(), pindexPrev);
+    }
     pblock->nNonce         = 0;
+    pblock->InvalidateCache();
     pblocktemplate->vTxSigOpsCost[0] = WITNESS_SCALE_FACTOR * GetLegacySigOpCount(*pblock->vtx[0]);
 
     BlockValidationState state;
@@ -284,6 +315,74 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
              Ticks<MillisecondsDouble>(time_1 - time_start), nPackagesSelected, nDescendantsUpdated,
              Ticks<MillisecondsDouble>(time_2 - time_1),
              Ticks<MillisecondsDouble>(time_2 - time_start));
+
+    return std::move(pblocktemplate);
+}
+
+std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewPoSTemplate(int64_t nStakeTime, int64_t* pFees)
+{
+    resetBlock();
+
+    pblocktemplate.reset(new CBlockTemplate());
+    if (!pblocktemplate.get()) {
+        return nullptr;
+    }
+    CBlock* const pblock = &pblocktemplate->block;
+
+    // Reserve coinbase slot.
+    pblock->vtx.emplace_back();
+    pblocktemplate->vTxFees.push_back(-1);
+    pblocktemplate->vTxSigOpsCost.push_back(-1);
+
+    LOCK(::cs_main);
+    CBlockIndex* pindexPrev = m_chainstate.m_chain.Tip();
+    assert(pindexPrev != nullptr);
+    nHeight = pindexPrev->nHeight + 1;
+
+    pblock->nVersion = 1;
+    if (chainparams.MineBlocksOnDemand()) {
+        pblock->nVersion = gArgs.GetIntArg("-blockversion", pblock->nVersion);
+    }
+    pblock->nTime = static_cast<uint32_t>(nStakeTime);
+    m_lock_time_cutoff = pindexPrev->GetMedianTimePast();
+    fIncludeWitness = DeploymentActiveAfter(pindexPrev, m_chainstate.m_chainman, Consensus::DEPLOYMENT_SEGWIT);
+
+    int nPackagesSelected = 0;
+    int nDescendantsUpdated = 0;
+    if (m_mempool) {
+        LOCK(m_mempool->cs);
+        addPackageTxs(*m_mempool, nPackagesSelected, nDescendantsUpdated, pblock->nTime);
+    }
+
+    m_last_block_num_txs = nBlockTx;
+    m_last_block_weight = nBlockWeight;
+
+    // Build empty PoS coinbase stamped with the masked kernel time.
+    CMutableTransaction coinbaseTx;
+    coinbaseTx.nTime = pblock->nTime;
+    coinbaseTx.vin.resize(1);
+    coinbaseTx.vin[0].prevout.SetNull();
+    coinbaseTx.vin[0].scriptSig = CScript() << nHeight << OP_0;
+    coinbaseTx.vout.resize(1);
+    coinbaseTx.vout[0].SetEmpty();
+    pblock->vtx[0] = MakeTransactionRef(std::move(coinbaseTx));
+
+    pblock->hashPrevBlock = pindexPrev->GetBlockHash();
+    pblock->nBits = GetNextTargetRequired(pindexPrev, chainparams.GetConsensus(), /*fProofOfStake=*/true);
+    pblock->nFlags = CBlockIndex::BLOCK_PROOF_OF_STAKE;
+    pblock->nNonce = 0;
+
+    if (fIncludeWitness) {
+        pblocktemplate->vchCoinbaseCommitment = m_chainstate.m_chainman.GenerateCoinbaseCommitment(*pblock, pindexPrev);
+    }
+    pblock->hashMerkleRoot = BlockMerkleRoot(*pblock);
+    pblock->InvalidateCache();
+
+    pblocktemplate->vTxFees[0] = -nFees;
+    pblocktemplate->vTxSigOpsCost[0] = WITNESS_SCALE_FACTOR * GetLegacySigOpCount(*pblock->vtx[0]);
+    if (pFees) {
+        *pFees = nFees;
+    }
 
     return std::move(pblocktemplate);
 }
@@ -545,8 +644,9 @@ void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSele
 
 void IncrementExtraNonce(CBlock* pblock, const CBlockIndex* pindexPrev, unsigned int& nExtraNonce)
 {
-    // Update nExtraNonce
-    static uint256 hashPrevBlock;
+    // Update nExtraNonce (thread-local so concurrent multi-wallet staking threads
+    // never race on or clobber each other's prior block hash).
+    thread_local uint256 hashPrevBlock;
     if (hashPrevBlock != pblock->hashPrevBlock) {
         nExtraNonce = 0;
         hashPrevBlock = pblock->hashPrevBlock;
@@ -655,9 +755,17 @@ bool SignBlock(CBlock& block, const CWallet& keystore)
     }
 }
 
+/** RAII guard that clears a wallet's m_staker_active flag on any exit from PoSMiner. */
+struct StakerActiveGuard {
+    CWallet* m_wallet;
+    explicit StakerActiveGuard(CWallet* w) : m_wallet(w) {}
+    ~StakerActiveGuard() { m_wallet->m_staker_active.store(false); }
+};
+
 // peercoin
 void PoSMiner(CWallet *pwallet)
 {
+    StakerActiveGuard active_guard(pwallet);
     pwallet->WalletLogPrintf("PoSMiner started for proof-of-stake\n");
     util::ThreadRename(strprintf("trollcoin-stake-miner-%s", pwallet->GetName()));
 
@@ -679,8 +787,11 @@ void PoSMiner(CWallet *pwallet)
         if (std::get_if<CNoDestination>(&dest)) {
             // create mintkey address
             auto op_dest = pwallet->GetNewDestination(OutputType::LEGACY, label);
-            if (!op_dest)
-                throw std::runtime_error("Error: Keypool ran out, please call keypoolrefill first.");
+            if (!op_dest) {
+                pwallet->WalletLogPrintf("Error in PoSMiner: Keypool ran out, please call keypoolrefill before restarting the mining thread\n");
+                pwallet->m_enabled_staking = false;
+                return;
+            }
             dest = *op_dest;
         }
 
@@ -695,6 +806,7 @@ void PoSMiner(CWallet *pwallet)
         while (true)
         {
             while (pwallet->IsLocked() || !pwallet->m_enabled_staking || fReindex || pwallet->chain().chainman().m_blockman.m_importing) {
+                pwallet->m_staker_active.store(false);
                 pwallet->m_last_coin_stake_search_interval = 0;
                 if (!SleepStaker(pwallet, 5000))
                     return;
@@ -704,6 +816,7 @@ void PoSMiner(CWallet *pwallet)
             // on an obsolete chain. In regtest mode we expect to fly solo.
             if (!Params().MineBlocksOnDemand()) {
                 while (pwallet->chain().getNodeCount(ConnectionDirection::Both) == 0 || pwallet->chain().isInitialBlockDownload()) {
+                    pwallet->m_staker_active.store(false);
                     pwallet->m_last_coin_stake_search_interval = 0;
                     if (!SleepStaker(pwallet, 10000))
                         return;
@@ -711,11 +824,14 @@ void PoSMiner(CWallet *pwallet)
             }
 
             while (GuessVerificationProgress(Params().TxData(), pwallet->chain().getTip()) < 0.996) {
+                pwallet->m_staker_active.store(false);
                 pwallet->m_last_coin_stake_search_interval = 0;
                 pwallet->WalletLogPrintf("Staker thread sleeps while sync at %f\n", GuessVerificationProgress(Params().TxData(), pwallet->chain().getTip()));
                 if (!SleepStaker(pwallet, 10000))
                     return;
             }
+
+            pwallet->m_staker_active.store(true);
 
             //
             // Create new block
@@ -747,6 +863,7 @@ void PoSMiner(CWallet *pwallet)
                     continue;
                 }
                 pwallet->WalletLogPrintf("Error in PoSMiner: Keypool ran out, please call keypoolrefill before restarting the mining thread\n");
+                pwallet->m_enabled_staking = false;
                 if (!SleepStaker(pwallet, 10000))
                    return;
 
@@ -790,7 +907,7 @@ void PoSMiner(CWallet *pwallet)
 void static ThreadStakeMiner(CWallet *pwallet)
 {
     pwallet->WalletLogPrintf("ThreadStakeMiner started\n");
-    while (true) {
+    while (!pwallet->m_stop_staking_thread && !ShutdownRequested()) {
         try {
             PoSMiner(pwallet);
             break;
@@ -800,6 +917,12 @@ void static ThreadStakeMiner(CWallet *pwallet)
         } catch (...) {
             PrintExceptionContinue(nullptr, "ThreadStakeMiner()");
         }
+        if (pwallet->m_stop_staking_thread || !pwallet->m_enabled_staking || ShutdownRequested()) {
+            break;
+        }
+        if (!SleepStaker(pwallet, 5000)) {
+            break;
+        }
     }
     pwallet->WalletLogPrintf("ThreadStakeMiner stopped\n");
 }
@@ -807,11 +930,13 @@ void static ThreadStakeMiner(CWallet *pwallet)
 // qtum
 void StakeCoins(bool fStake, CWallet *pwallet, std::unique_ptr<std::vector<std::thread>>& threadStakeMinerGroup)
 {
-    // If threadStakeMinerGroup is initialized join all threads and clear the vector
+    // If threadStakeMinerGroup is initialized, signal stop, join all threads, and clear.
     if (threadStakeMinerGroup) {
+        pwallet->m_stop_staking_thread = true;
         for (std::thread& thread : *threadStakeMinerGroup)
             if (thread.joinable()) thread.join();
         threadStakeMinerGroup->clear();
+        pwallet->m_stop_staking_thread = false;
     }
 
     if (fStake) {

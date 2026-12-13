@@ -2052,10 +2052,33 @@ util::Result<CTxDestination> DescriptorScriptPubKeyMan::GetNewDestination(const 
     }
 }
 
+std::optional<int32_t> DescriptorScriptPubKeyMan::FindScriptIndex(const CScript& script) const
+{
+    AssertLockHeld(cs_desc_man);
+    auto it = m_map_script_pub_keys.find(script);
+    if (it != m_map_script_pub_keys.end()) {
+        return it->second;
+    }
+    // PoS coinstakes convert P2PKH kernels into P2PK outputs; fall back to the
+    // corresponding P2PKH script only when the exact script (e.g. pk()/combo())
+    // was not found directly.
+    std::vector<std::vector<unsigned char>> solutions;
+    if (Solver(script, solutions) == TxoutType::PUBKEY) {
+        const CPubKey pubkey(solutions[0]);
+        if (pubkey.IsValid()) {
+            it = m_map_script_pub_keys.find(GetScriptForDestination(PKHash(pubkey)));
+            if (it != m_map_script_pub_keys.end()) {
+                return it->second;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 isminetype DescriptorScriptPubKeyMan::IsMine(const CScript& script) const
 {
     LOCK(cs_desc_man);
-    if (m_map_script_pub_keys.count(script) > 0) {
+    if (FindScriptIndex(script).has_value()) {
         return ISMINE_SPENDABLE;
     }
     return ISMINE_NO;
@@ -2219,8 +2242,8 @@ std::vector<WalletDestination> DescriptorScriptPubKeyMan::MarkUnusedAddresses(co
 {
     LOCK(cs_desc_man);
     std::vector<WalletDestination> result;
-    if (IsMine(script)) {
-        int32_t index = m_map_script_pub_keys[script];
+    if (const auto opt_index = FindScriptIndex(script)) {
+        int32_t index = *opt_index;
         if (index >= m_wallet_descriptor.next_index) {
             WalletLogPrintf("%s: Detected a used keypool item at index %d, mark all keypool items up to this item as used\n", __func__, index);
             auto out_keys = std::make_unique<FlatSigningProvider>();
@@ -2325,11 +2348,12 @@ bool DescriptorScriptPubKeyMan::SetupDescriptorGeneration(const CExtKey& master_
     } // no default case, so the compiler can warn about missing cases
     assert(!desc_prefix.empty());
 
-    // Mainnet derives at 0', testnet and regtest derive at 1'
+    // Mainnet derives at 10' (shared convention across TrollCoin Core 3.0 and
+    // TrollCoin-Electrum; inherited from BlackCoin SLIP-0044 — do not change
+    // without a coordinated wallet-recovery plan), testnet/regtest derive at 1'.
     if (Params().IsTestChain()) {
         desc_prefix += "/1h";
     } else {
-        // Blackcoin: Use BIP44 value according to https://github.com/satoshilabs/slips/blob/master/slip-0044.md
         desc_prefix += "/10h";
     }
 
@@ -2404,14 +2428,12 @@ std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvid
 {
     LOCK(cs_desc_man);
 
-    // Find the index of the script
-    auto it = m_map_script_pub_keys.find(script);
-    if (it == m_map_script_pub_keys.end()) {
+    // Find the index of the script (exact first, then P2PK -> P2PKH fallback).
+    const auto opt_index = FindScriptIndex(script);
+    if (!opt_index) {
         return nullptr;
     }
-    int32_t index = it->second;
-
-    return GetSigningProvider(index, include_private);
+    return GetSigningProvider(*opt_index, include_private);
 }
 
 std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvider(const CPubKey& pubkey) const
@@ -2464,21 +2486,14 @@ std::unique_ptr<SigningProvider> DescriptorScriptPubKeyMan::GetSolvingProvider(c
 
 bool DescriptorScriptPubKeyMan::CanProvide(const CScript& script, SignatureData& sigdata)
 {
-    return IsMine(script);
+    return IsMine(script) != ISMINE_NO;
 }
 
 bool DescriptorScriptPubKeyMan::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const
 {
     std::unique_ptr<FlatSigningProvider> keys = std::make_unique<FlatSigningProvider>();
     for (const auto& coin_pair : coins) {
-        std::unique_ptr<FlatSigningProvider> coin_keys;
-        // handle pubkeys gracefully
-        std::vector<valtype> vSolutions;
-        TxoutType whichType = Solver(coin_pair.second.out.scriptPubKey, vSolutions);
-        if (whichType == TxoutType::PUBKEY)
-            coin_keys = GetSigningProvider(GetScriptForDestination(PKHash(CPubKey(vSolutions[0]))), true);
-        else
-            coin_keys = GetSigningProvider(coin_pair.second.out.scriptPubKey, true);
+        std::unique_ptr<FlatSigningProvider> coin_keys = GetSigningProvider(coin_pair.second.out.scriptPubKey, true);
         if (!coin_keys) {
             continue;
         }
@@ -2711,6 +2726,26 @@ std::unordered_set<CScript, SaltedSipHasher> DescriptorScriptPubKeyMan::GetScrip
 
     for (auto const& [script_pub_key, index] : m_map_script_pub_keys) {
         if (index >= minimum_index) script_pub_keys.insert(script_pub_key);
+    }
+    return script_pub_keys;
+}
+
+std::unordered_set<CScript, SaltedSipHasher> DescriptorScriptPubKeyMan::GetFilterScriptPubKeys(int32_t minimum_index) const
+{
+    LOCK(cs_desc_man);
+    std::unordered_set<CScript, SaltedSipHasher> script_pub_keys;
+    script_pub_keys.reserve(m_map_script_pub_keys.size());
+
+    for (auto const& [script_pub_key, index] : m_map_script_pub_keys) {
+        if (index >= minimum_index) script_pub_keys.insert(script_pub_key);
+    }
+    // PoS coinstakes pay top-level P2PKH keys to raw P2PK outputs; include those P2PK
+    // scripts only when the exact P2PKH script is owned (excludes sh(pkh(...)), etc.).
+    for (auto const& [pubkey, index] : m_map_pubkeys) {
+        if (index >= minimum_index &&
+            m_map_script_pub_keys.count(GetScriptForDestination(PKHash(pubkey))) > 0) {
+            script_pub_keys.insert(GetScriptForRawPubKey(pubkey));
+        }
     }
     return script_pub_keys;
 }

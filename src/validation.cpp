@@ -829,9 +829,10 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return false; // state filled in by CheckTxInputs
     }
 
-    // Blackcoin: Minimum fee check
+    // TrollCoin: per-started-kB minimum fee is relay policy only (not block consensus).
+    // Report TX_MEMPOOL_POLICY so peers relaying low-fee transactions are not penalized.
     if (Params().GetConsensus().IsProtocolV3_1(nTimeTx) && ws.m_base_fees < GetMinFee(tx, nTimeTx))
-        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-fee-not-enough");
+        return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "bad-txns-fee-not-enough");
 
     if (m_pool.m_require_standard && !AreInputsStandard(tx, m_view)) {
         return state.Invalid(TxValidationResult::TX_INPUTS_NOT_STANDARD, "bad-txns-nonstandard-inputs");
@@ -2351,6 +2352,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     std::vector<int> prevheights;
     CAmount nFees = 0;
     CAmount nActualStakeReward = 0;
+    CAmount nNetBlockValueDelta = 0;
     int nInputs = 0;
     int64_t nSigOpsCost = 0;
     blockundo.vtxundo.reserve(block.vtx.size() - 1);
@@ -2400,10 +2402,32 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-sigops");
         }
 
-        if (!tx.IsCoinBase())
+        if (tx.IsCoinBase())
         {
+            const CAmount cb_out{tx.GetValueOut()};
+            if (cb_out > std::numeric_limits<CAmount>::max() - nNetBlockValueDelta) {
+                LogPrintf("ERROR: ConnectBlock(): net block emission overflow on coinbase\n");
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-inflation");
+            }
+            nNetBlockValueDelta += cb_out;
+        }
+        else
+        {
+            if (block.IsProofOfWork() && tx.IsCoinStake()) {
+                LogPrintf("ERROR: ConnectBlock(): coinstake transaction in proof-of-work block\n");
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cs-in-pow");
+            }
+            const CAmount tx_value_in{view.GetValueIn(tx)};
+            const CAmount tx_value_out{tx.GetValueOut()};
+            const CAmount tx_delta{tx_value_out - tx_value_in};
+            if ((tx_delta > 0 && nNetBlockValueDelta > std::numeric_limits<CAmount>::max() - tx_delta) ||
+                (tx_delta < 0 && nNetBlockValueDelta < std::numeric_limits<CAmount>::min() - tx_delta)) {
+                LogPrintf("ERROR: ConnectBlock(): net block emission overflow\n");
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-inflation");
+            }
+            nNetBlockValueDelta += tx_delta;
             if (tx.IsCoinStake())
-                nActualStakeReward = tx.GetValueOut()-view.GetValueIn(tx);
+                nActualStakeReward = tx_delta;
             // regular-tx fees are already accumulated above via CheckTxInputs (txfee)
 
             std::vector<CScriptCheck> vChecks;
@@ -2434,18 +2458,32 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
              Ticks<MillisecondsDouble>(time_connect) / num_blocks_total);
 
     if (block.IsProofOfWork()) {
-        CAmount blockReward = nFees + GetBlockSubsidy(pindex->nHeight, params.GetConsensus(), false);
+        const CAmount subsidy{GetBlockSubsidy(pindex->nHeight, params.GetConsensus(), false)};
+        CAmount blockReward = nFees + subsidy;
         if (block.vtx[0]->GetValueOut() > blockReward) {
             LogPrintf("ERROR: ConnectBlock(): coinbase pays too much (actual=%d vs limit=%d)\n", block.vtx[0]->GetValueOut(), blockReward);
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-amount");
         }
+        // Conservation-of-money invariant: net coins created across the whole block
+        // must never exceed the block subsidy, independent of fee accounting.
+        if (nNetBlockValueDelta > subsidy) {
+            LogPrintf("ERROR: ConnectBlock(): net block emission exceeds subsidy (actual=%d vs limit=%d)\n", nNetBlockValueDelta, subsidy);
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-inflation");
+        }
     }
 
     if (block.IsProofOfStake() && params.GetConsensus().IsProtocolV3(block.GetBlockTime())) {
-        CAmount blockReward = nFees + GetBlockSubsidy(pindex->nHeight, params.GetConsensus(), true);
+        const CAmount subsidy{GetBlockSubsidy(pindex->nHeight, params.GetConsensus(), true)};
+        CAmount blockReward = nFees + subsidy;
         if (nActualStakeReward > blockReward) {
             LogPrintf("ERROR: ConnectBlock(): coinstake pays too much (actual=%d vs limit=%d)\n", nActualStakeReward, blockReward);
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cs-amount");
+        }
+        // Conservation-of-money invariant: net coins created across the whole block
+        // must never exceed the stake subsidy, independent of fee accounting.
+        if (nNetBlockValueDelta > subsidy) {
+            LogPrintf("ERROR: ConnectBlock(): net PoS block emission exceeds subsidy (actual=%d vs limit=%d)\n", nNetBlockValueDelta, subsidy);
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-inflation");
         }
     }
 
@@ -3594,9 +3632,12 @@ static bool CheckBlockSignature(const CBlock& block)
         std::vector<unsigned char>& vchPubKey = vSolutions[0];
         return CPubKey(vchPubKey).Verify(block.GetHash(), block.vchBlockSig);
     }
-    else {
+    else if (whichType == TxoutType::NULL_DATA) {
         // Block signing key also can be encoded in the nonspendable output
-        // This allows to not pollute UTXO set with useless outputs e.g. in case of multisig staking
+        // This allows to not pollute UTXO set with useless outputs e.g. in case of multisig staking.
+        // Match legacy 2.x Solver(TX_NULL_DATA): exactly one data push <= 40 bytes
+        // (compressed 33-byte pubkey) with no trailing opcodes.
+        static constexpr size_t LEGACY_MAX_OP_RETURN_RELAY{40};
         const CScript& script = txout.scriptPubKey;
         CScript::const_iterator pc = script.begin();
         opcodetype opcode;
@@ -3609,6 +3650,8 @@ static bool CheckBlockSignature(const CBlock& block)
         if (opcode != OP_RETURN)
             return false;
         if (!script.GetOp(pc, opcode, vchPushValue))
+            return false;
+        if (pc != script.end() || vchPushValue.size() > LEGACY_MAX_OP_RETURN_RELAY)
             return false;
         if (!IsCompressedOrUncompressedPubKey(vchPushValue))
             return false;
@@ -3809,11 +3852,14 @@ bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensu
             if (block.vtx[0]->vout.size() != 2 || !block.vtx[0]->vout[0].IsEmpty() || block.vtx[0]->vout[1].nValue)
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-not-empty", "coinbase output not empty for proof-of-stake block");
         }
+    }
 
-        // The remaining transactions must not be coinstake.
-        for (unsigned int i = 2; i < block.vtx.size(); i++)
-            if (block.vtx[i]->IsCoinStake())
-                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cs-multiple", "more than one coinstake");
+    // No transaction after position 1 may be a coinstake, in either PoS or PoW blocks
+    // (a PoW block already has !vtx[1]->IsCoinStake(), so this also rejects any coinstake in PoW).
+    for (unsigned int i = 2; i < block.vtx.size(); i++) {
+        if (block.vtx[i]->IsCoinStake()) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cs-multiple", "unexpected coinstake transaction");
+        }
     }
 
     // Check proof-of-stake block signature
@@ -4056,11 +4102,18 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
     if (!blockman.CheckSyncCheckpoint(nHeight, chain.Tip()))
         return state.Invalid(BlockValidationResult::BLOCK_HEADER_SYNC, "bad-fork-prior-to-synch-checkpoint", strprintf("%s: forked chain older than synchronized checkpoint (height %d)", __func__, nHeight));
 
-    // Retain the parent-time rule used by the proven historical replay. The
-    // stricter legacy-source comparison needs a full-history and regtest gate
-    // before it can safely replace this rule.
+    // On mainnet nProtocolV2Time == 0 so GetMedianTimePast() already returns
+    // pindexPrev->GetBlockTime() (matching legacy 2.x GetPastTimeLimit()). The
+    // explicit post-checkpoint check below pins the strict parent-time invariant
+    // on live mainnet independently of any future GetMedianTimePast() changes.
     if (block.GetBlockTime() <= pindexPrev->GetMedianTimePast())
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "time-too-old", "block's timestamp is too early");
+
+    if (chainman.GetParams().GetChainType() == ChainType::MAIN &&
+        nHeight > chainman.GetParams().Checkpoints().GetHeight() &&
+        block.GetBlockTime() <= pindexPrev->GetBlockTime()) {
+        return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "time-too-old", "block's timestamp is too early");
+    }
 
     // Check timestamp
     if (block.Time() > NodeClock::now() + std::chrono::seconds{MAX_FUTURE_BLOCK_TIME}) {

@@ -131,7 +131,7 @@ public:
         // from genesis. Setting these to 0 makes IsProtocolV2/V3 true chain-wide.
         consensus.nProtocolV2Time = 0;
         consensus.nProtocolV3Time = 0;
-        consensus.nProtocolV3_1Time = 1713938400;
+        consensus.nProtocolV3_1Time = 0;
         consensus.nLastPOWBlock = 7777777;
         consensus.nStakeTimestampMask = 0xf; // 15
         consensus.nCoinbaseMaturity = 77;
@@ -391,7 +391,7 @@ public:
         uint256 hash = h.GetHash();
         std::copy_n(hash.begin(), 4, pchMessageStart.begin());
 
-        nDefaultPort = 45714;
+        nDefaultPort = 45000;
 
         genesis = CreateGenesisBlock(1393221600, 216178, 0x1f00ffff, 1, 0);
         consensus.hashGenesisBlock = genesis.GetHash();
@@ -471,7 +471,7 @@ public:
         pchMessageStart[1] = 0x35;
         pchMessageStart[2] = 0x22;
         pchMessageStart[3] = 0x06;
-        nDefaultPort = 35714;
+        nDefaultPort = 35000;
         m_assumed_blockchain_size = 0;
 
         for (const auto& [dep, height] : opts.activation_heights) {

@@ -83,6 +83,7 @@ BITCOIN_TESTS =\
   test/blk_pos_persist_dos_tests.cpp \
   test/blk_sync_checkpoint_tests.cpp \
   test/blk_time_gate_tests.cpp \
+  test/blk_review_fixes_tests.cpp \
   test/blockchain_tests.cpp \
   test/blockencodings_tests.cpp \
   test/blockfilter_index_tests.cpp \

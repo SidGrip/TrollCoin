@@ -299,6 +299,10 @@ bool BlockManager::LoadBlockIndex(const std::optional<uint256>& snapshot_blockha
         if (previous_index && pindex->nHeight > previous_index->nHeight + 1) {
             return error("%s: block index is non-contiguous, index of height %d missing", __func__, previous_index->nHeight + 1);
         }
+        if (pindex->nHeight > 0 && pindex->pprev == nullptr) {
+            return error("%s: block index entry at height %d (hash=%s) has null pprev (unlinked)",
+                         __func__, pindex->nHeight, pindex->GetBlockHash().ToString());
+        }
         previous_index = pindex;
         pindex->nChainWork = (pindex->pprev ? pindex->pprev->nChainWork : 0) + GetBlockProof(*pindex);
         pindex->nTimeMax = (pindex->pprev ? std::max(pindex->pprev->nTimeMax, pindex->nTime) : pindex->nTime);

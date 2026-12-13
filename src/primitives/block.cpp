@@ -22,15 +22,34 @@ uint256 CBlockHeader::GetHash() const
 
 uint256 CBlockHeader::GetPoWHash() const
 {
-    // Return the memoized hash if set; acquire/release makes a parallel precompute's
-    // store fully visible before we read m_pow_hash.
-    if (m_pow_hash_valid.load(std::memory_order_acquire))
-        return m_pow_hash;
+    uint256 cached;
+    if (ReadCachedPoWHash(cached)) return cached;
 
+    const uint64_t g = m_pow_hash_gen.load(std::memory_order_acquire);
     uint256 thash;
     scrypt_1024_1_1_256(BEGIN(nVersion), BEGIN(thash));
-    m_pow_hash = thash;
-    m_pow_hash_valid.store(true, std::memory_order_release);
+
+    // Only publish if the header has not been invalidated during scrypt and no
+    // other writer currently holds the exclusive odd-state bit.
+    if (m_pow_hash_gen.load(std::memory_order_acquire) != g) return thash;
+    uint64_t cur = m_pow_hash_state.load(std::memory_order_acquire);
+    if ((cur & 1u) == 0 && cur != (g << 1)) {
+        const uint64_t writing = (g << 1) | 1u;
+        if (m_pow_hash_state.compare_exchange_strong(cur, writing, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            // Pair with ReadCachedPoWHash()'s acquire fence ([atomics.fences]):
+            // any reader whose relaxed word load observes a store below is
+            // guaranteed to see the odd writing state (or a later state) on its
+            // closing state check, preventing mixed-snapshot reads.
+            std::atomic_thread_fence(std::memory_order_release);
+            uint64_t words[4];
+            std::memcpy(words, thash.begin(), sizeof(words));
+            for (int i = 0; i < 4; ++i) {
+                m_pow_hash_words[i].store(words[i], std::memory_order_relaxed);
+            }
+            const uint64_t final_state = (m_pow_hash_gen.load(std::memory_order_acquire) == g) ? (g << 1) : 0u;
+            m_pow_hash_state.store(final_state, std::memory_order_release);
+        }
+    }
     return thash;
 }
 

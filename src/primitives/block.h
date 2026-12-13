@@ -12,6 +12,7 @@
 #include <util/time.h>
 
 #include <atomic>
+#include <cstring>
 
 /** Nodes collect new transactions into a block, hash them into a hash tree,
  * and scan through nonce values to make the block's hash satisfy proof-of-work
@@ -35,9 +36,14 @@ public:
     uint32_t nFlags;
 
     // Memory-only cache of the scrypt identity/PoW hash (see GetPoWHash()). Node-local,
-    // consensus-invisible. Atomic flag lets a parallel precompute pass fill it.
-    mutable uint256 m_pow_hash{};
-    mutable std::atomic<bool> m_pow_hash_valid{false};
+    // consensus-invisible. Generation-guarded atomic seqlock keeps concurrent readers,
+    // publishers, copies, and invalidations race-free without a mutex:
+    // - m_pow_hash_gen is monotonically bumped by InvalidateCache().
+    // - m_pow_hash_state is 0 (empty), odd ((g << 1) | 1) while a single writer is
+    //   updating m_pow_hash_words, or even (g << 1) when published for generation g.
+    mutable std::atomic<uint64_t> m_pow_hash_gen{1};
+    mutable std::atomic<uint64_t> m_pow_hash_state{0};
+    mutable std::atomic<uint64_t> m_pow_hash_words[4]{};
 
     CBlockHeader()
     {
@@ -76,7 +82,9 @@ public:
     }
 
     // Clear the cached PoW hash; call after any in-place mutation of header fields.
-    void InvalidateCache() const { m_pow_hash_valid.store(false, std::memory_order_relaxed); }
+    // Bumps the generation without touching m_pow_hash_state so an active writer's
+    // exclusive odd-state bit can never be broken by a concurrent invalidation.
+    void InvalidateCache() const { m_pow_hash_gen.fetch_add(1, std::memory_order_acq_rel); }
 
     bool IsNull() const
     {
@@ -98,7 +106,27 @@ public:
     }
 
 private:
+    bool ReadCachedPoWHash(uint256& out) const
+    {
+        static_assert(sizeof(uint256) == 4 * sizeof(uint64_t));
+        const uint64_t g1 = m_pow_hash_gen.load(std::memory_order_acquire);
+        const uint64_t s1 = m_pow_hash_state.load(std::memory_order_acquire);
+        if (s1 == 0 || (s1 & 1u) != 0 || s1 != (g1 << 1)) return false;
+        uint64_t words[4];
+        for (int i = 0; i < 4; ++i) {
+            words[i] = m_pow_hash_words[i].load(std::memory_order_relaxed);
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t s2 = m_pow_hash_state.load(std::memory_order_acquire);
+        const uint64_t g2 = m_pow_hash_gen.load(std::memory_order_acquire);
+        if (s2 != s1 || g2 != g1) return false;
+        std::memcpy(out.begin(), words, sizeof(words));
+        return true;
+    }
+
     // Shared body of copy/move: copy the plain fields and propagate the cached hash.
+    // Precondition: caller holds exclusive access to *this (the destination), since
+    // header fields are plain non-atomic data. Source `o` may be shared concurrently.
     void AssignFrom(const CBlockHeader& o)
     {
         nVersion = o.nVersion;
@@ -108,8 +136,21 @@ private:
         nBits = o.nBits;
         nNonce = o.nNonce;
         nFlags = o.nFlags;
-        m_pow_hash = o.m_pow_hash;
-        m_pow_hash_valid.store(o.m_pow_hash_valid.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        uint256 cached;
+        if (o.ReadCachedPoWHash(cached)) {
+            uint64_t words[4];
+            std::memcpy(words, cached.begin(), sizeof(words));
+            const uint64_t g = m_pow_hash_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+            m_pow_hash_state.store((g << 1) | 1u, std::memory_order_release);
+            // Pair with ReadCachedPoWHash()'s acquire fence for uniform seqlock ordering.
+            std::atomic_thread_fence(std::memory_order_release);
+            for (int i = 0; i < 4; ++i) {
+                m_pow_hash_words[i].store(words[i], std::memory_order_relaxed);
+            }
+            m_pow_hash_state.store(g << 1, std::memory_order_release);
+        } else {
+            InvalidateCache();
+        }
     }
 };
 

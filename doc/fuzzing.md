@@ -216,9 +216,9 @@ EOF
 $ make -C src/ trollcoind
 $ mkdir -p inputs/
 $ honggfuzz/honggfuzz --exit_upon_crash --quiet --timeout 4 -n 1 -Q \
-      -E HFND_TCP_PORT=35714 -f inputs/ -- \
+      -E HFND_TCP_PORT=35000 -f inputs/ -- \
           src/trollcoind -regtest -discover=0 -dns=0 -dnsseed=0 -listenonion=0 \
-                         -nodebuglogfile -bind=127.0.0.1:35714 -logthreadnames \
+                         -nodebuglogfile -bind=127.0.0.1:35000 -logthreadnames \
                          -debug
 ```
 

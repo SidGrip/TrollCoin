@@ -33,20 +33,20 @@ const CBaseChainParams& BaseParams()
 }
 
 /**
- * Port numbers for incoming Tor connections (15717, 25717, 45717, 35717) have
+ * Port numbers for incoming Tor connections (15001, 25001, 45001, 35001) have
  * been chosen arbitrarily to keep ranges of used ports tight.
  */
 std::unique_ptr<CBaseChainParams> CreateBaseChainParams(const ChainType chain)
 {
     switch (chain) {
     case ChainType::MAIN:
-        return std::make_unique<CBaseChainParams>("", 17000, 15717);
+        return std::make_unique<CBaseChainParams>("", 17000, 15001);
     case ChainType::TESTNET:
-        return std::make_unique<CBaseChainParams>("testnet", 27000, 25717);
+        return std::make_unique<CBaseChainParams>("testnet", 27000, 25001);
     case ChainType::SIGNET:
-        return std::make_unique<CBaseChainParams>("signet", 45715, 45717);
+        return std::make_unique<CBaseChainParams>("signet", 47000, 45001);
     case ChainType::REGTEST:
-        return std::make_unique<CBaseChainParams>("regtest", 35715, 35717);
+        return std::make_unique<CBaseChainParams>("regtest", 37000, 35001);
     }
     assert(false);
 }
